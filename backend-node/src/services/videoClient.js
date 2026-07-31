@@ -18,6 +18,65 @@ const {
   jwtPartLengths,
 } = require('./klingJwt');
 
+const VIDEO_FETCH_RETRY_MAX = 4;
+
+function formatFetchError(err) {
+  const msg = String((err && err.message) || err || 'fetch failed');
+  const cause = err && err.cause ? String(err.cause.message || err.cause.code || err.cause) : '';
+  const code = (err && (err.code || (err.cause && err.cause.code))) || '';
+  return [msg, code && code !== msg ? code : '', cause && cause !== msg ? cause : '']
+    .filter(Boolean)
+    .join(' | ')
+    .slice(0, 400);
+}
+
+function isTransientVideoFetchError(err) {
+  const text = formatFetchError(err);
+  return /fetch failed|ENOTFOUND|EAI_AGAIN|ECONNRESET|ETIMEDOUT|ESOCKETTIMEDOUT|ECONNREFUSED|EPIPE|TLS|socket disconnected|UND_ERR|other side closed|network/i.test(
+    text
+  );
+}
+
+async function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * 跨境方舟链路瞬时 DNS/TLS 失败时重试；成功或非瞬时错误立即返回/抛出。
+ */
+async function fetchWithRetry(url, init, opts = {}) {
+  const {
+    retries = VIDEO_FETCH_RETRY_MAX,
+    label = 'video-fetch',
+    log = null,
+  } = opts;
+  let lastErr;
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    try {
+      return await fetch(url, init);
+    } catch (err) {
+      lastErr = err;
+      const transient = isTransientVideoFetchError(err);
+      if (log) {
+        log.warn(`[${label}] fetch 失败`, {
+          attempt,
+          max: retries,
+          transient,
+          error: formatFetchError(err),
+          url: String(url).slice(0, 120),
+        });
+      }
+      if (!transient || attempt >= retries) {
+        const enriched = new Error(formatFetchError(err));
+        enriched.cause = err;
+        throw enriched;
+      }
+      await sleepMs(1200 * attempt);
+    }
+  }
+  throw lastErr;
+}
+
 /**
  * ?? provider ??????????api_protocol ??????????
  */
@@ -680,14 +739,18 @@ async function callVolcengineOmniVideoApi(config, log, opts) {
     has_voice_ref: !!voice_reference_url,
   });
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: 'Bearer ' + (config.api_key || ''),
+  const res = await fetchWithRetry(
+    url,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + (config.api_key || ''),
+      },
+      body: JSON.stringify(body),
     },
-    body: JSON.stringify(body),
-  });
+    { label: 'VolcOmni-create', log, retries: VIDEO_FETCH_RETRY_MAX }
+  );
   const raw = await res.text();
   log.info('[VolcOmni] 创建响应', { video_gen_id, status: res.status, raw: raw.slice(0, 1000) });
 
@@ -3775,14 +3838,18 @@ async function callVideoApi(db, log, opts) {
     has_last_frame: !!lastForApi,
     frame_count: (firstForApi ? 1 : 0) + (lastForApi ? 1 : 0),
   });
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: 'Bearer ' + (config.api_key || ''),
+  const res = await fetchWithRetry(
+    url,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + (config.api_key || ''),
+      },
+      body: JSON.stringify(body),
     },
-    body: JSON.stringify(body),
-  });
+    { label: 'Video-create', log, retries: VIDEO_FETCH_RETRY_MAX }
+  );
   const raw = await res.text();
   log.info('Video API raw response', { video_gen_id, status: res.status, raw: raw.slice(0, 1000) });
   if (!res.ok) {
@@ -3910,7 +3977,11 @@ async function pollVideoTask(db, log, videoGenId, taskId, config, maxAttempts = 
       }
       const pollRound = attempt + 1;
       log.info('[poll] 发起查询', { video_gen_id: videoGenId, round: pollRound, url });
-      const res = await fetch(url, { method: 'GET', headers });
+      const res = await fetchWithRetry(
+        url,
+        { method: 'GET', headers },
+        { label: 'Video-poll', log, retries: 3 }
+      );
       const raw = await res.text();
       const bodyLogged =
         pollLogBodyMax === Infinity

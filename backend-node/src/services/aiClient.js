@@ -106,13 +106,28 @@ function postJSONWithTimeout(url, headers, body, timeoutMs = 600000) {
   });
 }
 
+/** 东南亚等跨境链路首包/TLS 常需 30–90s，60s 静默极易误杀 */
+const DEFAULT_STREAM_SILENCE_MS = 180000;
+const STREAM_NETWORK_RETRY_MAX = 3;
+
+function isTransientAiNetworkError(err) {
+  const msg = String((err && err.message) || err || '');
+  return /silence timeout|TLS|ECONNRESET|ETIMEDOUT|ESOCKETTIMEDOUT|socket disconnected|fetch failed|ECONNREFUSED|EPIPE|network|UND_ERR|other side closed/i.test(
+    msg
+  );
+}
+
+async function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
  * 用 SSE 流式输出（stream: true）请求 OpenAI 兼容接口。
  * 流式模式下 socket 每收到一个 token 就重置静默计时器，只要模型在生成就不会超时，
  * 彻底解决分镜等长耗时任务的 "fetch failed / timeout" 问题。
- * silenceTimeoutMs：连续多少毫秒无任何数据才判定超时（默认 60 秒）。
+ * silenceTimeoutMs：连续多少毫秒无任何数据才判定超时（默认 180 秒，适配跨境慢首包）。
  */
-function postJSONStream(url, headers, body, silenceTimeoutMs = 60000, onProgress = null) {
+function postJSONStream(url, headers, body, silenceTimeoutMs = DEFAULT_STREAM_SILENCE_MS, onProgress = null) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(url);
     const mod = parsed.protocol === 'https:' ? https : http;
@@ -335,25 +350,70 @@ async function generateText(db, log, serviceType, userPrompt, systemPrompt, opti
     ...(json_mode ? { response_format: { type: 'json_object' } } : {}),
   };
   body = applyDeepSeekChatOptions(config, body);
+  const silenceMs =
+    options.silence_timeout_ms != null ? Number(options.silence_timeout_ms) : DEFAULT_STREAM_SILENCE_MS;
   const startMs = Date.now();
-  log.info('AI generateText request', { url: url.slice(0, 60), model, max_tokens: finalMaxTokens ?? '(model default)', json_mode, stream: true });
-  const res = await postJSONStream(url, { Authorization: 'Bearer ' + (config.api_key || '') }, body, 60000, (receivedLen, event, accumulated) => {
-    if (event === 'first_token') {
-      log.info('AI stream first token', { model, ttft_ms: Date.now() - startMs });
-    } else if (receivedLen > 0 && receivedLen % 500 < 20) {
-      // 每积累约 500 字符记录一次进度
-      log.info('AI stream progress', { model, received_chars: receivedLen, elapsed_ms: Date.now() - startMs });
-    }
-    // 调用者提供的流式回调（如分镜增量解析），传入当前已积累的完整文本
-    if (streamCallback && accumulated) streamCallback(accumulated);
+  log.info('AI generateText request', {
+    url: url.slice(0, 60),
+    model,
+    max_tokens: finalMaxTokens ?? '(model default)',
+    json_mode,
+    stream: true,
+    silence_timeout_ms: silenceMs,
   });
+
+  let res;
+  let lastErr;
+  for (let attempt = 1; attempt <= STREAM_NETWORK_RETRY_MAX; attempt++) {
+    try {
+      res = await postJSONStream(
+        url,
+        { Authorization: 'Bearer ' + (config.api_key || '') },
+        body,
+        silenceMs,
+        (receivedLen, event, accumulated) => {
+          if (event === 'first_token') {
+            log.info('AI stream first token', { model, ttft_ms: Date.now() - startMs, attempt });
+          } else if (receivedLen > 0 && receivedLen % 500 < 20) {
+            log.info('AI stream progress', {
+              model,
+              received_chars: receivedLen,
+              elapsed_ms: Date.now() - startMs,
+            });
+          }
+          if (streamCallback && accumulated) streamCallback(accumulated);
+        }
+      );
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+      const transient = isTransientAiNetworkError(err);
+      log.warn('AI generateText stream attempt failed', {
+        model,
+        attempt,
+        max: STREAM_NETWORK_RETRY_MAX,
+        transient,
+        error: String(err && err.message ? err.message : err).slice(0, 240),
+      });
+      if (!transient || attempt >= STREAM_NETWORK_RETRY_MAX) throw err;
+      await sleepMs(1500 * attempt);
+    }
+  }
+  if (lastErr) throw lastErr;
+
   // 流式模式下 res.body 已是拼接好的完整文本内容（非 JSON）
   const content = res.body;
   const elapsedMs = Date.now() - startMs;
   if (!content) {
     throw new Error('AI 返回内容为空');
   }
-  log.info('AI raw response received', { model, text_length: content.length, elapsed_ms: elapsedMs, text_preview: content.slice(0, 200) });
+  log.info('AI raw response received', {
+    model,
+    text_length: content.length,
+    elapsed_ms: elapsedMs,
+    text_preview: content.slice(0, 200),
+  });
   return content;
 }
 
@@ -431,7 +491,8 @@ async function streamGenerateText(db, log, serviceType, userPrompt, systemPrompt
     ...(json_mode ? { response_format: { type: 'json_object' } } : {}),
   };
   body = applyDeepSeekChatOptions(config, body);
-  const silenceMs = options.silence_timeout_ms != null ? Number(options.silence_timeout_ms) : 120000;
+  const silenceMs =
+    options.silence_timeout_ms != null ? Number(options.silence_timeout_ms) : DEFAULT_STREAM_SILENCE_MS;
   const startMs = Date.now();
   log.info('AI streamGenerateText request', {
     url: url.slice(0, 60),
@@ -439,23 +500,49 @@ async function streamGenerateText(db, log, serviceType, userPrompt, systemPrompt
     max_tokens: finalMaxTokens ?? '(model default)',
     json_mode,
     stream: true,
+    silence_timeout_ms: silenceMs,
   });
   let lastLen = 0;
-  const res = await postJSONStream(
-    url,
-    { Authorization: 'Bearer ' + (config.api_key || '') },
-    body,
-    silenceMs,
-    (receivedLen, event, accumulated) => {
-      if (event === 'first_token') {
-        log.info('AI stream first token', { model, ttft_ms: Date.now() - startMs });
-      }
-      if (!accumulated || accumulated.length <= lastLen) return;
-      const delta = accumulated.slice(lastLen);
-      lastLen = accumulated.length;
-      if (onDelta && delta) onDelta(delta);
+  let res;
+  let lastErr;
+  const onProgress = (receivedLen, event, accumulated) => {
+    if (event === 'first_token') {
+      log.info('AI stream first token', { model, ttft_ms: Date.now() - startMs });
     }
-  );
+    if (!accumulated || accumulated.length <= lastLen) return;
+    const delta = accumulated.slice(lastLen);
+    lastLen = accumulated.length;
+    if (onDelta && delta) onDelta(delta);
+  };
+
+  for (let attempt = 1; attempt <= STREAM_NETWORK_RETRY_MAX; attempt++) {
+    lastLen = 0;
+    try {
+      res = await postJSONStream(
+        url,
+        { Authorization: 'Bearer ' + (config.api_key || '') },
+        body,
+        silenceMs,
+        onProgress
+      );
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+      const transient = isTransientAiNetworkError(err);
+      log.warn('AI streamGenerateText attempt failed', {
+        model,
+        attempt,
+        max: STREAM_NETWORK_RETRY_MAX,
+        transient,
+        error: String(err && err.message ? err.message : err).slice(0, 240),
+      });
+      if (!transient || attempt >= STREAM_NETWORK_RETRY_MAX) throw err;
+      await sleepMs(1500 * attempt);
+    }
+  }
+  if (lastErr) throw lastErr;
+
   const content = res.body;
   if (!content) {
     throw new Error('AI 返回内容为空');
